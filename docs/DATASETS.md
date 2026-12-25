@@ -6,9 +6,7 @@ Nothing in this repository is protected health information. The demo cohort is
 **generated**, not sampled from any patient record, and every real dataset named
 below is a public-use file with no data use agreement and no identifiers.
 
-Be precise with the client about what that buys and what it costs. It removes
-the BAA, the IRB conversation and the breach surface entirely — you can put this
-on a laptop and demo it anywhere. It also means the reported metrics describe the
+The reported metrics describe the
 generator, not a population, and must not be presented as validated clinical
 performance. See "How to read the numbers" below.
 
