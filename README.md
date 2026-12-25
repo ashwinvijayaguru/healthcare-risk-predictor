@@ -1,4 +1,4 @@
-# Super-Utilizer Risk Console
+# Healthcare Risk Predictor
 
 Predicts whether a patient is likely to become a high healthcare utilizer in the
 next 6–12 months, explains why in terms a care manager can act on, and writes a
