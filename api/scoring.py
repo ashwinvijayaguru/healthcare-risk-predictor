@@ -9,6 +9,8 @@ import time
 from dataclasses import asdict
 from typing import Any
 
+from pathlib import Path
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -21,7 +23,8 @@ from ml.config import (
     LABEL_ED_VISITS,
     TIER_META,
 )
-from ml.explain import attribute, group_attribution, red_flags
+from ml.config import FEATURE_PROFILES, PROFILE_META
+from ml.explain import attribute, group_attribution, red_flags, skipped_rules
 from ml.features import build_feature_frame
 
 log = logging.getLogger(__name__)
@@ -50,14 +53,20 @@ class RiskScorer:
     _instance: "RiskScorer | None" = None
     _lock = threading.Lock()
 
-    def __init__(self) -> None:
+    def __init__(self, model_path: Path | None = None) -> None:
         settings = get_settings()
-        if not settings.model_path.exists():
+        path = model_path or settings.model_path
+        if not path.exists():
             raise ModelNotLoadedError(
-                f"model bundle not found at {settings.model_path}. "
+                f"model bundle not found at {path}. "
                 "Run `python -m ml.generate_cohort && python -m ml.train` first."
             )
-        self.bundle: dict[str, Any] = joblib.load(settings.model_path)
+        self.model_path = path
+        self.bundle: dict[str, Any] = joblib.load(path)
+        self.profile: str = self.bundle.get("profile", "full")
+        if self.profile not in FEATURE_PROFILES:
+            raise ModelNotLoadedError(f"bundle declares unknown profile {self.profile!r}")
+        self.profile_meta: dict[str, Any] = dict(PROFILE_META[self.profile])
         self.model = self.bundle["model"]
         self.tier_cuts: dict[str, float] = self.bundle["tier_cuts"]
         self.base_rate: float = float(self.bundle.get("base_rate", 0.06))
@@ -65,9 +74,11 @@ class RiskScorer:
         self.prob_floor: float = float(bounds.get("floor", 0.001))
         self.prob_ceiling: float = float(bounds.get("ceiling", 0.95))
 
+        suffix = "" if self.profile == "full" else f"_{self.profile}"
+        metrics_file = path.parent / f"metrics{suffix}.json"
         self.metrics: dict[str, Any] = {}
-        if settings.metrics_path.exists():
-            self.metrics = json.loads(settings.metrics_path.read_text())
+        if metrics_file.exists():
+            self.metrics = json.loads(metrics_file.read_text())
 
         # Score distribution used to convert a probability into a panel
         # percentile. Derived once from the recorded tier cuts so the API does
@@ -79,19 +90,40 @@ class RiskScorer:
         log.info("loaded %s v%s (%s)", self.bundle["model_name"], self.bundle["model_version"],
                  self.bundle.get("estimator_kind", "unknown"))
 
+    # One cached scorer per model file, so both profiles can be served at once.
+    _registry: dict[str, "RiskScorer"] = {}
+
     @classmethod
-    def instance(cls) -> "RiskScorer":
-        if cls._instance is None:
+    def instance(cls, profile: str | None = None) -> "RiskScorer":
+        settings = get_settings()
+        profile = profile or settings.default_profile
+        if profile not in FEATURE_PROFILES:
+            raise ModelNotLoadedError(f"unknown profile {profile!r}")
+        suffix = "" if profile == "full" else f"_{profile}"
+        path = settings.model_path.parent / f"model{suffix}.joblib"
+        key = str(path)
+        if key not in cls._registry:
             with cls._lock:
-                if cls._instance is None:
-                    cls._instance = RiskScorer()
-        return cls._instance
+                if key not in cls._registry:
+                    cls._registry[key] = RiskScorer(path)
+        return cls._registry[key]
+
+    @classmethod
+    def available(cls) -> list[str]:
+        """Profiles with a trained bundle actually present on disk."""
+        settings = get_settings()
+        found = []
+        for profile in FEATURE_PROFILES:
+            suffix = "" if profile == "full" else f"_{profile}"
+            if (settings.model_path.parent / f"model{suffix}.joblib").exists():
+                found.append(profile)
+        return found
 
     @classmethod
     def reset(cls) -> None:
-        """Drop the cached bundle so the next call reloads from disk."""
+        """Drop cached bundles so the next call reloads from disk."""
         with cls._lock:
-            cls._instance = None
+            cls._registry.clear()
 
     # ------------------------------------------------------------------ tiers
     def tier_for(self, probability: float) -> str:
@@ -113,7 +145,7 @@ class RiskScorer:
         started = time.perf_counter()
 
         frame = pd.DataFrame([intake])
-        X = build_feature_frame(frame)
+        X = build_feature_frame(frame, self.profile)
         raw_probability = float(self.model.predict_proba(X)[:, 1][0])
         # Bounded to what the calibration data supports (see ml.train).
         probability = min(max(raw_probability, self.prob_floor), self.prob_ceiling)
@@ -122,6 +154,7 @@ class RiskScorer:
         drivers, protective = attribute(self.bundle, X)
         groups = group_attribution(self.bundle, X)
         flags = red_flags(intake)
+        not_assessed = skipped_rules(intake)
 
         latency_ms = int((time.perf_counter() - started) * 1000)
 
@@ -140,8 +173,15 @@ class RiskScorer:
             "protective_factors": [asdict(d) for d in protective],
             "group_attribution": groups,
             "red_flags": [asdict(f) for f in flags],
+            # Rules that could not run. The difference between "checked and
+            # clear" and "nobody asked" matters at the bedside.
+            "rules_not_assessed": not_assessed,
             "model_name": self.bundle["model_name"],
             "model_version": self.bundle["model_version"],
+            "profile": self.profile,
+            "profile_label": self.profile_meta["label"],
+            "profile_caveat": self.profile_meta["caveat"],
+            "has_sdoh": self.profile_meta["has_sdoh"],
             "model_trained_at": self.bundle["trained_at"],
             "latency_ms": latency_ms,
             "disclaimer": DISCLAIMER,
@@ -163,9 +203,9 @@ class RiskScorer:
         if intake["inpatient_admits_12mo"]:
             util.append(f"{int(intake['inpatient_admits_12mo'])} admissions "
                         f"({int(intake['inpatient_days_12mo'])} days)")
-        if intake["prior_30d_readmission"]:
+        if intake.get("prior_30d_readmission"):
             util.append("prior 30-day readmission")
-        if intake["days_since_last_discharge"] < 90:
+        if intake.get("days_since_last_discharge", 999) < 90:
             util.append(f"discharged {int(intake['days_since_last_discharge'])} days ago")
         parts.append("Prior 12 months: " + (", ".join(util) if util else "no acute utilisation") + ".")
 
@@ -185,10 +225,11 @@ class RiskScorer:
             f"(Charlson {int(intake['charlson_index'])})"
             + (f", including {', '.join(conditions)}." if conditions else ".")
         )
-        parts.append(
-            f"{int(intake['medication_count'])} active medications "
-            f"({int(intake['high_risk_med_count'])} high-risk), PDC {intake['medication_adherence_pdc']:.2f}."
-        )
+        medication_line = (f"{int(intake['medication_count'])} active medications "
+                           f"({int(intake['high_risk_med_count'])} high-risk)")
+        if "medication_adherence_pdc" in intake:
+            medication_line += f", PDC {intake['medication_adherence_pdc']:.2f}"
+        parts.append(medication_line + ".")
 
         social = [
             label for key, label in (
@@ -197,12 +238,17 @@ class RiskScorer:
                 ("financial_strain", "financial strain"), ("limited_health_literacy", "limited health literacy"),
             ) if intake.get(key)
         ]
-        if not intake.get("caregiver_support"):
-            social.append("no reliable caregiver")
-        parts.append("Social drivers: " + (", ".join(social) if social else "none recorded") + ".")
-
-        sdoh_share = result["group_attribution"].get("sdoh", 0.0)
-        parts.append(f"Social factors account for {sdoh_share*100:.0f}% of the modelled risk increase.")
+        if self.profile_meta["has_sdoh"]:
+            if not intake.get("caregiver_support"):
+                social.append("no reliable caregiver")
+            parts.append("Social drivers: " + (", ".join(social) if social else "none recorded") + ".")
+            sdoh_share = result["group_attribution"].get("sdoh", 0.0)
+            parts.append(
+                f"Social factors account for {sdoh_share*100:.0f}% of the modelled risk increase.")
+        else:
+            parts.append(
+                "Social drivers were NOT assessed: this model is trained on a data source "
+                "that contains none, so unmet social need is invisible to this score.")
 
         criticals = [f["title"] for f in result["red_flags"] if f["severity"] == "critical"]
         if criticals:

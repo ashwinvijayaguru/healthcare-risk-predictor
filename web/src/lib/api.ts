@@ -1,4 +1,4 @@
-import type { Assessment, FormSchema, Intake, ModelInfo } from "./types";
+import type { Assessment, FormSchema, Intake, ModelInfo, Profile } from "./types";
 
 const BASE = import.meta.env.VITE_API_BASE ?? "";
 
@@ -27,14 +27,53 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-export const getFormSchema = () => request<FormSchema>("/api/v1/form-schema");
-export const getModelInfo = () => request<ModelInfo>("/api/v1/model");
+export const getFormSchema = (profile?: Profile) =>
+  request<FormSchema>(`/api/v1/form-schema${profile ? `?profile=${profile}` : ""}`);
 
-export const scorePatient = (externalRef: string, intake: Intake) =>
+export const getModelInfo = (profile?: Profile) =>
+  request<ModelInfo>(`/api/v1/model${profile ? `?profile=${profile}` : ""}`);
+
+export const scorePatient = (externalRef: string, intake: Intake, profile?: Profile) =>
   request<Assessment>("/api/v1/assessments", {
     method: "POST",
-    body: JSON.stringify({ patient: { external_ref: externalRef }, intake }),
+    body: JSON.stringify({ patient: { external_ref: externalRef }, intake, profile }),
   });
+
+/**
+ * Defaults for the public-data model. Its inputs come from a hospital
+ * encounter extract, so they describe an admission rather than a panel member.
+ */
+export const DEFAULT_PUBLIC_INTAKE: Intake = {
+  age: 65, ed_visits_12mo: 0, inpatient_admits_12mo: 0, inpatient_days_12mo: 0,
+  outpatient_visits_12mo: 0, chronic_condition_count: 7, charlson_index: 2,
+  heart_failure: 0, copd: 0, diabetes_complicated: 0, ckd_any: 0,
+  chronic_liver_disease: 0, cancer_active: 0, serious_mental_illness: 0,
+  substance_use_disorder: 0, cognitive_impairment: 0, mobility_impairment: 0,
+  medication_count: 16, high_risk_med_count: 1, medication_changed: 0,
+  on_diabetes_medication: 1, lab_procedures: 43, procedures: 1,
+  length_of_stay: 4, a1c_tested: 0, a1c_high: 0,
+};
+
+export const PUBLIC_PRESETS: Preset[] = [
+  {
+    id: "pub-stable",
+    name: "Routine admission",
+    note: "Short stay, few comorbidities, no prior acute use.",
+    intake: { ...DEFAULT_PUBLIC_INTAKE, age: 55, chronic_condition_count: 4, length_of_stay: 2 },
+  },
+  {
+    id: "pub-complex",
+    name: "Complex, long stay",
+    note: "High comorbidity and medication burden with prior admissions.",
+    intake: {
+      ...DEFAULT_PUBLIC_INTAKE, age: 76, chronic_condition_count: 9, charlson_index: 7,
+      heart_failure: 1, copd: 1, ckd_any: 1, diabetes_complicated: 1,
+      ed_visits_12mo: 2, inpatient_admits_12mo: 2, inpatient_days_12mo: 9,
+      medication_count: 24, high_risk_med_count: 3, medication_changed: 1,
+      lab_procedures: 71, procedures: 3, length_of_stay: 11, a1c_tested: 1, a1c_high: 1,
+    },
+  },
+];
 
 /** Defaults for a healthy adult, so the form opens in a valid state. */
 export const DEFAULT_INTAKE: Intake = {

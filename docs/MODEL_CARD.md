@@ -1,4 +1,11 @@
-# Model card — superutilizer-risk v1.2.0
+# Model card — synthetic model (`full`)
+
+> **This model is trained on generated data.** For the model trained on real
+> hospital records, see [MODEL_CARD_PUBLIC.md](MODEL_CARD_PUBLIC.md), which
+> scores AUROC 0.618 against this one's 0.883. That gap is what a generator
+> scoring its own assumptions looks like.
+
+# risk- predictor v1.2.0
 
 Generated from `artifacts/metrics.json`. Re-running `python -m ml.train` regenerates every number here.
 

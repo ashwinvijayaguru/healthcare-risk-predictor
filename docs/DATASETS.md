@@ -10,9 +10,49 @@ The reported metrics describe the
 generator, not a population, and must not be presented as validated clinical
 performance. See "How to read the numbers" below.
 
-## What actually trained the shipped model
+## What actually trained the shipped models
 
-`ml/generate_cohort.py` — 60,000 synthetic adults with a 6–12 month outcome window.
+Two cohorts, two models. The **default is the real one.**
+
+### 1. UCI Diabetes 130-US Hospitals, 1999–2008 — REAL, and now in use
+
+101,766 inpatient encounters, 71,518 patients, 130 US hospitals. Public domain,
+no DUA, de-identified at source. Fetched by `python -m ml.ingest.uci_diabetes`.
+
+Source: <https://archive.ics.uci.edu/dataset/296>
+Citation: Strack et al., BioMed Research International, 2014.
+
+After taking each patient's first encounter as the index: 70,829 patients, 15.9%
+positive. Trained model: **AUROC 0.618**, AUPRC 0.218.
+
+**It carries no social determinants.** None. `weight` is 97% missing,
+`payer_code` 40% missing, and there is no housing, food, transport, isolation or
+financial field at any completeness. The `public_clinical` profile therefore has
+28 features and no social drivers, and eleven of the thirteen red-flag rules
+cannot be evaluated against it. The API reports those as `rules_not_assessed`.
+
+Three things this dataset taught us that a synthetic cohort could not:
+
+* **ICD-9 codes arrive truncated.** Only 6.9% carry a decimal, and in practice
+  only the 250.x diabetes family is sub-classified. "585" has no CKD stage;
+  "571" has no liver sub-type. Severity-specific features cannot be derived
+  honestly, so the adapter emits `ckd_any` and `chronic_liver_disease` instead of
+  `ckd_stage4_plus` and `cirrhosis`. Mapping bare 585 onto "stage 4+ or dialysis"
+  would have inflated apparent severity across 3,938 encounters.
+* **`readmitted` is outcome data, not history.** Exposing it as a feature while
+  also using it in the label made it predict 55.6% of positives at probability
+  1.0 and lifted AUROC from 0.618 to 0.836. It is now label-only.
+* **Follow-up length varies.** There is no date column, so encounters are ordered
+  by `encounter_id` and a patient indexed late in the collection period has less
+  opportunity to accrue events. This depresses measured performance and cannot be
+  corrected from the file alone.
+
+### 2. Synthetic cohort — still shipped, clearly labelled
+
+`ml/generate_cohort.py` — 60,000 synthetic adults with a 6–12 month outcome
+window. It exists because it is the only cohort here that carries social
+drivers, which the brief requires and no public individual-level file supplies
+for free.
 
 The generator is not arbitrary. It samples two correlated latent variables
 (clinical burden, social adversity), generates observed features conditioned on
@@ -41,9 +81,14 @@ above the USDA household rate; it is defensible for a Medicaid-weighted panel bu
 it is a choice, not a match. Mean age is deliberately older than the general
 adult population because a care-management panel is.
 
-## Public datasets the adapters target
+## Other public datasets the adapters target
 
-`ml/ingest/` contains working loaders that map each source onto the same feature
+**Status: written, syntax-checked, never run against a real download.** Only
+`uci_diabetes.py` has actually been executed. Budget a day to validate each of
+these against a real file before promising a client a retrain on them — the UCI
+adapter needed three substantive corrections on first contact with real data.
+
+`ml/ingest/` contains loaders that map each source onto the same feature
 contract. Once an adapter returns `FEATURE_NAMES + is_super_utilizer`,
 `python -m ml.train --data <file>` needs no other change.
 
@@ -99,9 +144,11 @@ individual answers should always override the area join.
 - **Neighborhood Atlas ADI** (Wisconsin) — the canonical Area Deprivation Index,
   free with registration. Drop-in replacement for the synthetic `area_deprivation_index`.
 
-## Suggested path to a real model
+## Suggested path to a better model
 
-1. Train on **MEPS** first. It is the only public source with individual social
+0. **Start from where we are.** The UCI model is real and weak (AUROC 0.618). The
+   gap to close is social data, which that file does not have.
+1. Train on **MEPS** next. It is the only public source with individual social
    data, so the SDOH coefficients mean something. Expect AUROC ~0.75–0.80 — lower
    than the synthetic figure, and the honest number.
 2. Validate the utilisation half on **DE-SynPUF**, which has real claims structure.
@@ -110,6 +157,19 @@ individual answers should always override the area join.
    candidate selection: the boosted model very likely wins on real data (see below).
 
 ## How to read the numbers
+
+### Real data (`public_clinical`, the default)
+
+| Metric | Value |
+|---|---|
+| AUROC | 0.618 |
+| AUPRC | 0.218 (prevalence 15.9%) |
+| Recall @ top 5% | 8.3% (1.7× lift) |
+
+Consistent with published readmission work on this dataset (0.64–0.70). **This is
+the number to quote.**
+
+### Synthetic cohort (`full`)
 
 Holdout performance on 12,000 unseen synthetic members:
 
@@ -121,15 +181,13 @@ Holdout performance on 12,000 unseen synthetic members:
 | Recall @ top 5% of panel | 46.7% (9.3× lift) |
 | Top tier | 2.3% of panel, 78% observed event rate |
 
-**These describe the generator, not a population.** Real super-utilizer models
-published on claims data report AUROC 0.78–0.86, so this sits at the optimistic
-end — expect a few points lower on real data, and say so before the client
-anchors on 0.88.
+**These describe the generator, not a population** — and now we can prove it. The
+same pipeline on real hospital data scores 0.618. A 0.265 AUROC gap between a
+calibrated generator and reality is the single most transferable lesson in this
+project, and it is worth showing a client directly.
 
-One finding to carry forward: **LightGBM did not beat regularised logistic
-regression here.** A paired bootstrap on the AUPRC difference gave −0.0038, CI
-[−0.0124, +0.0048] — indistinguishable — so the selection rule in `ml/train.py`
-picks the simpler model. That is partly an artifact of a log-linear generator,
-where a GLM is close to optimal. On real claims with threshold effects and
-interactions the booster usually wins, and the harness will pick it up
-automatically without a code change.
+The earlier prediction also held. On the synthetic cohort, LightGBM did not beat
+regularised logistic regression (paired bootstrap −0.0038, CI [−0.0124, +0.0048]),
+and the model card predicted the booster would win on real claims because of
+threshold effects and interactions a GLM cannot represent. On the UCI data the
+harness selects **LightGBM**, with no code change.

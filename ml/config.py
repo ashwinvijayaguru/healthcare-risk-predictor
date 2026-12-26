@@ -137,8 +137,93 @@ FEATURES: tuple[FeatureSpec, ...] = (
                 patient_phrase="medical information being hard to follow", absent_label="No health literacy concerns"),
 )
 
+# ---------------------------------------------------------------------------
+# Public-data features
+# ---------------------------------------------------------------------------
+# Real public claims files carry detail the synthetic cohort does not, and lack
+# detail it has. These exist only in the public_clinical profile.
+PUBLIC_EXTRA_FEATURES: tuple[FeatureSpec, ...] = (
+    FeatureSpec("medication_changed", "binary", "Medication regimen changed this stay",
+                "medications", patient_phrase="a recent change to your medicines",
+                absent_label="No medication change this stay"),
+    FeatureSpec("on_diabetes_medication", "binary", "On diabetes medication", "medications",
+                patient_phrase="taking medicine to manage your diabetes",
+                absent_label="Not on diabetes medication"),
+    FeatureSpec("lab_procedures", "numeric", "Lab procedures this stay", "clinical", 0, 150,
+                "procedures", "how much testing your care has needed"),
+    FeatureSpec("procedures", "numeric", "Procedures this stay", "clinical", 0, 10,
+                "procedures", "procedures carried out during your stay"),
+    FeatureSpec("length_of_stay", "numeric", "Length of stay", "utilization", 1, 14, "days",
+                "how long your hospital stay lasted"),
+    FeatureSpec("a1c_tested", "binary", "HbA1c measured", "clinical",
+                patient_phrase="blood sugar testing during your stay",
+                absent_label="HbA1c not measured", higher_is_protective=True),
+    FeatureSpec("a1c_high", "binary", "HbA1c above 7%", "clinical",
+                patient_phrase="blood sugar running higher than the target range",
+                absent_label="HbA1c in range"),
+    # Severity-agnostic variants. Real claims extracts frequently truncate ICD
+    # codes to three digits, which erases stage and sub-type, so these say only
+    # what the data can actually support.
+    FeatureSpec("ckd_any", "binary", "Chronic kidney disease (any stage)", "clinical",
+                patient_phrase="kidney disease that needs monitoring",
+                absent_label="No chronic kidney disease"),
+    FeatureSpec("chronic_liver_disease", "binary", "Chronic liver disease", "clinical",
+                patient_phrase="a long-term liver condition",
+                absent_label="No chronic liver disease"),
+)
+
+ALL_FEATURES: tuple[FeatureSpec, ...] = FEATURES + PUBLIC_EXTRA_FEATURES
+
 FEATURE_NAMES: tuple[str, ...] = tuple(f.name for f in FEATURES)
-FEATURE_BY_NAME: dict[str, FeatureSpec] = {f.name: f for f in FEATURES}
+FEATURE_BY_NAME: dict[str, FeatureSpec] = {f.name: f for f in ALL_FEATURES}
+
+# ---------------------------------------------------------------------------
+# Feature profiles
+# ---------------------------------------------------------------------------
+# A profile is the set of inputs a given training source can honestly supply.
+# A model bundle records its profile, and the API serves the matching form, so
+# a model trained without social data cannot be fed social data at inference and
+# pretend it used it.
+PUBLIC_CLINICAL_FEATURES: tuple[str, ...] = (
+    "age",
+    # No prior_30d_readmission: that field is outcome data in this source.
+    # No days_since_last_discharge: not recorded, and fabricating it from the
+    # admission count would add a feature with no information in it.
+    "ed_visits_12mo", "inpatient_admits_12mo", "inpatient_days_12mo",
+    "outpatient_visits_12mo",
+    "chronic_condition_count", "charlson_index",
+    "heart_failure", "copd", "diabetes_complicated", "ckd_any", "chronic_liver_disease",
+    "cancer_active", "serious_mental_illness", "substance_use_disorder",
+    "cognitive_impairment", "mobility_impairment",
+    "medication_count", "high_risk_med_count",
+    "medication_changed", "on_diabetes_medication",
+    "lab_procedures", "procedures", "length_of_stay", "a1c_tested", "a1c_high",
+)
+
+FEATURE_PROFILES: dict[str, tuple[str, ...]] = {
+    # Synthetic cohort: every contract feature, social drivers included.
+    "full": FEATURE_NAMES,
+    # UCI Diabetes 130-US Hospitals: real claims-derived data, NO social drivers.
+    "public_clinical": PUBLIC_CLINICAL_FEATURES,
+}
+
+PROFILE_META = {
+    "full": {
+        "label": "Full model (synthetic cohort)",
+        "source": "Synthetic cohort calibrated to published population statistics",
+        "has_sdoh": True,
+        "caveat": "Trained on generated data. Social drivers are modelled, not measured.",
+    },
+    "public_clinical": {
+        "label": "Public-data model (UCI, real)",
+        "source": "UCI Diabetes 130-US Hospitals 1999-2008, 101,766 real encounters",
+        "has_sdoh": False,
+        "caveat": (
+            "Trained on real hospital data. Contains NO social determinants, so it "
+            "cannot see housing, food, transport or financial risk at all."
+        ),
+    },
+}
 
 GROUP_LABELS = {
     "demographics": "Demographics",

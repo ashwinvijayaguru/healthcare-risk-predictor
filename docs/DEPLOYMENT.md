@@ -7,13 +7,18 @@ Requires Python 3.11+ and Node 18+.
 ```bash
 git clone <repo> && cd superutilizer
 
-python -m venv .venv && .venv\Scripts\activate.bat   # Windows: .venv\Scripts\activate
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
-python -m ml.generate_cohort --n 60000    # ~15 s  → data/cohort.parquet
-python -m ml.train                        # ~60 s  → artifacts/model.joblib
+make train-all                            # ~3 min, both models
+# equivalently:
+#   python -m ml.generate_cohort --n 60000                  # synthetic cohort
+#   python -m ml.train                                      # → model.joblib
+#   python -m ml.ingest.uci_diabetes                        # downloads real UCI data (19 MB)
+#   python -m ml.train --data data/cohort_public.parquet \
+#       --profile public_clinical                           # → model_public_clinical.joblib
 
-cd web && npm install && npm run build && cd ..  # removed install && npm as I have installed the npm
+cd web && npm install && npm run build && cd ..
 
 uvicorn api.main:app --port 8000
 ```
@@ -27,6 +32,9 @@ Verify:
 curl -s localhost:8000/api/v1/health
 # {"status":"ok","model_loaded":true,"database":true,
 #  "narrative_provider":"template","version":"1.2.0"}
+
+curl -s "localhost:8000/api/v1/model" | jq '.profile, .has_sdoh, .available_profiles'
+# "public_clinical"  false  ["full","public_clinical"]
 ```
 
 `make demo` runs all of the above.
@@ -60,15 +68,31 @@ Two things that bite:
   Dockerfile installs it. Without it you get an opaque import error.
 - The container runs as a non-root `app` user; `/app/data` is chowned to it.
 
-## Enabling LLM patient summaries
+## Choosing which model serves
 
 ```bash
-export SURISK_ANTHROPIC_API_KEY=sk-ant-...
+export SURISK_DEFAULT_PROFILE=public_clinical   # real UCI data, no SDOH (default)
+export SURISK_DEFAULT_PROFILE=full              # synthetic cohort, with SDOH
 ```
 
-Without it, summaries come from the deterministic template and everything still
-works — `/api/v1/health` reports which provider is live. The LLM path adds 2–5 s
-of latency; the template path is ~1 ms.
+Either way both are loaded if their bundles exist, and a caller can select per
+request with `"profile": "full"` on the POST body or `?profile=` on the GET
+endpoints. The UI exposes this as a switch above the workspace.
+
+## Enabling LLM patient summaries (OpenAI)
+
+```bash
+export SURISK_OPENAI_API_KEY=sk-...
+export SURISK_OPENAI_MODEL=gpt-4o-mini     # gpt-4o, gpt-4.1 and gpt-5 also work
+```
+
+Without a key, summaries come from the deterministic template and everything
+still works — `/api/v1/health` reports which provider is live. The LLM path adds
+2–5 s; the template path is ~1 ms.
+
+`SURISK_OPENAI_BASE_URL` points elsewhere for Azure OpenAI or any
+OpenAI-compatible gateway. The integration is plain HTTP via `httpx`, so there
+is no SDK to pin and no dependency to upgrade when the SDK changes.
 
 ## Production checklist
 
@@ -88,8 +112,13 @@ It is a demo build; several of these are deliberate gaps, not oversights.
 - [ ] **Clinical sign-off on the red-flag rules and the tier actions.** These are
       written from published practice but they encode care decisions and need a
       named clinical owner.
-- [ ] **Retrain on real data.** The shipped model is trained on a synthetic
-      cohort and its coefficients should not drive real outreach.
+- [ ] **Retrain on the client's own data.** Neither shipped model is fit for
+      outreach: the synthetic one is generated, and the real one scores AUROC
+      0.618 and is blind to social risk. They demonstrate the pipeline.
+- [ ] **Source individual-level social data.** This is the main gap. No free
+      public claims file carries it; MEPS does at survey level, and the client's
+      own screening data is better. Until then the public model's
+      `rules_not_assessed` list stays at eleven.
 
 **Should do**
 
@@ -151,4 +180,7 @@ which are otherwise silent in production.
 | `RuntimeError: intake schema does not match the trained feature contract` | `ml/config.py` and `api/schemas.py` diverged. Intentional — fix the mismatch. |
 | SPA 404s at `/` | `web/dist` missing. Run `npm run build`. |
 | LightGBM `ImportError` in Docker | `libgomp1` not installed. |
+| First score takes ~570 ms, then 40 ms | Expected. Building the TreeExplainer walks the whole ensemble; it is cached per bundle afterwards. |
+| 422 "requires fields that were not supplied" | The payload does not match the chosen model's profile. Fetch `/api/v1/form-schema?profile=…` for the right field set. |
+| `InconsistentVersionWarning` on load | Bundle was pickled by a different scikit-learn. Retrain with `make train-all`. |
 | Every condition inverted after a DE-SynPUF run | Its flags are `1 = has`, `2 = does not`. |

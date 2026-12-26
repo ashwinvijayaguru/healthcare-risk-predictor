@@ -7,7 +7,7 @@ services:
       SURISK_ENVIRONMENT: production
       SURISK_DATABASE_URL: postgresql+psycopg://surisk:surisk@db:5432/surisk
       SURISK_CORS_ORIGINS: http://localhost:8000
-      # SURISK_ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      # SURISK_OPENAI_API_KEY: ${OPENAI_API_KEY}
       # SURISK_API_KEY: ${SURISK_API_KEY}
     depends_on:
       db:

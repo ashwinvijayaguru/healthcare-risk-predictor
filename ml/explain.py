@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from ml.config import FEATURE_BY_NAME, GROUP_LABELS
-from ml.features import MODEL_FEATURE_NAMES
+from ml.features import MODEL_FEATURE_NAMES  # noqa: F401  (kept for back-compat)
 
 # Derived features are real model inputs but meaningless to a care manager.
 #
@@ -94,6 +94,10 @@ def _display_for(name: str) -> tuple[str, DisplaySpec | Any] | None:
 Severity = Literal["critical", "warning", "advisory"]
 
 
+# Inputs each rule reads. A rule is skipped when any of them is absent.
+RULE_REQUIREMENTS: dict[str, tuple[str, ...]] = {'FREQUENT_ED': ('ed_visits_12mo',), 'POST_DISCHARGE_WINDOW': ('prior_30d_readmission', 'days_since_last_discharge'), 'ADHERENCE_HIGH_RISK_MEDS': ('medication_adherence_pdc', 'high_risk_med_count'), 'SEVERE_POLYPHARMACY': ('medication_count',), 'OPIOID_WITH_SUD': ('opioid_therapy', 'substance_use_disorder'), 'UNSTABLE_HOUSING_WITH_ACUTE_CONDITION': ('housing_instability', 'heart_failure', 'copd', 'ckd_stage4_plus'), 'COMPOUND_SOCIAL_RISK': ('housing_instability', 'food_insecurity', 'transportation_barrier', 'social_isolation', 'financial_strain', 'limited_health_literacy'), 'TRANSPORT_DRIVEN_GAPS': ('transportation_barrier', 'missed_appointments_12mo'), 'UNMANAGED_MULTIMORBIDITY': ('has_primary_care', 'chronic_condition_count'), 'FALL_RISK_ALONE': ('falls_12mo', 'lives_alone', 'caregiver_support'), 'SMI_WITH_ISOLATION': ('serious_mental_illness', 'social_isolation'), 'COGNITIVE_MED_MANAGEMENT': ('cognitive_impairment', 'medication_count', 'caregiver_support'), 'FOOD_INSECURITY_DIET_SENSITIVE': ('food_insecurity', 'diabetes_complicated', 'heart_failure')}
+
+
 def state_label(spec: Any, value: float) -> str:
     """Render a feature as the state the patient is actually in.
 
@@ -139,6 +143,16 @@ class RedFlag:
     evidence: dict[str, Any] = field(default_factory=dict)
 
 
+def bundle_features(bundle: dict) -> list[str]:
+    """The feature list the bundle was actually trained on.
+
+    Read from the bundle, never from a module constant: two models with
+    different profiles are served side by side, and a constant would silently
+    apply one model's feature space to the other's inputs.
+    """
+    return list(bundle.get("feature_names") or MODEL_FEATURE_NAMES)
+
+
 def _linear_shap(bundle: dict, X: pd.DataFrame) -> np.ndarray:
     """Exact Shapley values for a StandardScaler -> LogisticRegression pipeline.
 
@@ -149,15 +163,21 @@ def _linear_shap(bundle: dict, X: pd.DataFrame) -> np.ndarray:
     pipeline = bundle["baseline_pipeline"]
     scaler = pipeline.named_steps["scale"]
     clf = pipeline.named_steps["clf"]
-    z = (X[list(MODEL_FEATURE_NAMES)].to_numpy() - scaler.mean_) / scaler.scale_
+    z = (X[bundle_features(bundle)].to_numpy() - scaler.mean_) / scaler.scale_
     return z * clf.coef_[0]
 
 
 def _tree_shap(bundle: dict, X: pd.DataFrame) -> np.ndarray:
     import shap
 
-    explainer = shap.TreeExplainer(bundle["booster"])
-    values = explainer.shap_values(X[list(MODEL_FEATURE_NAMES)])
+    # Building a TreeExplainer walks the whole ensemble, which cost ~700ms on
+    # every request when it was constructed per call. It depends only on the
+    # fitted model, so it is built once and cached on the bundle.
+    explainer = bundle.get("_tree_explainer")
+    if explainer is None:
+        explainer = shap.TreeExplainer(bundle["booster"])
+        bundle["_tree_explainer"] = explainer
+    values = explainer.shap_values(X[bundle_features(bundle)])
     if isinstance(values, list):  # older shap returns one array per class
         values = values[1]
     return np.asarray(values)
@@ -182,7 +202,7 @@ def attribute(bundle: dict, X: pd.DataFrame, top_n: int = 6) -> tuple[list[Drive
 
     raw = contributions(bundle, X)[0]
     folded: dict[str, float] = {}
-    for name, value in zip(MODEL_FEATURE_NAMES, raw):
+    for name, value in zip(bundle_features(bundle), raw):
         resolved = _display_for(name)
         if resolved is None:
             continue
@@ -223,7 +243,7 @@ def group_attribution(bundle: dict, X: pd.DataFrame) -> dict[str, float]:
     """
     raw = contributions(bundle, X)[0]
     totals: dict[str, float] = {key: 0.0 for key in GROUP_LABELS}
-    for name, value in zip(MODEL_FEATURE_NAMES, raw):
+    for name, value in zip(bundle_features(bundle), raw):
         resolved = _display_for(name)
         if resolved and value > 0:
             totals[resolved[1].group] += float(value)
@@ -237,14 +257,34 @@ def group_attribution(bundle: dict, X: pd.DataFrame) -> dict[str, float]:
 # Clinical red flags (model-independent)
 # ---------------------------------------------------------------------------
 
-def red_flags(p: dict[str, Any]) -> list[RedFlag]:
-    """Deterministic clinical rules evaluated on the raw intake record."""
+def red_flags(record: dict[str, Any]) -> list[RedFlag]:
+    """Deterministic clinical rules evaluated on the raw intake record.
+
+    A rule whose inputs the active data source does not carry is SKIPPED, not
+    evaluated against a default. Defaulting `housing_instability` to 0 would
+    report "no housing risk" for a model that never looked, which is a false
+    reassurance rather than an honest absence. ``skipped_rules`` on the result
+    records what could not be checked.
+    """
     flags: list[RedFlag] = []
+    p = record
 
     def add(**kwargs: Any) -> None:
         flags.append(RedFlag(**kwargs))
 
-    if p["ed_visits_12mo"] >= 4:
+    def has(*fields: str) -> bool:
+        return all(field in p for field in fields)
+
+    """Deterministic clinical rules evaluated on the raw intake record.
+
+    A rule whose inputs the current data source does not carry is SKIPPED, not
+    evaluated against a default. Defaulting `housing_instability` to 0 would
+    silently report "no housing risk" for a model that never looked, which is a
+    false reassurance rather than a missing answer.
+    """
+    flags: list[RedFlag] = []
+
+    if has("ed_visits_12mo") and p["ed_visits_12mo"] >= 4:
         add(code="FREQUENT_ED", severity="critical",
             title="Frequent emergency department use",
             detail=f"{int(p['ed_visits_12mo'])} ED visits in the past 12 months meets the frequent-utilizer threshold.",
@@ -252,7 +292,8 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             suggested_action="Review what drove each visit and put a same-day access plan in place with primary care.",
             evidence={"ed_visits_12mo": p["ed_visits_12mo"]})
 
-    if p["prior_30d_readmission"] == 1 or p["days_since_last_discharge"] <= 30:
+    if has("prior_30d_readmission", "days_since_last_discharge") and (
+            p["prior_30d_readmission"] == 1 or p["days_since_last_discharge"] <= 30):
         add(code="POST_DISCHARGE_WINDOW", severity="critical",
             title="Recent discharge or 30-day readmission history",
             detail="The member is inside, or has previously failed, the 30-day post-discharge window.",
@@ -261,7 +302,7 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             evidence={"days_since_last_discharge": p["days_since_last_discharge"],
                       "prior_30d_readmission": p["prior_30d_readmission"]})
 
-    if p["medication_adherence_pdc"] < 0.6 and p["high_risk_med_count"] >= 1:
+    if has("medication_adherence_pdc", "high_risk_med_count") and p["medication_adherence_pdc"] < 0.6 and p["high_risk_med_count"] >= 1:
         add(code="ADHERENCE_HIGH_RISK_MEDS", severity="critical",
             title="Poor adherence on high-risk medications",
             detail=(f"PDC {p['medication_adherence_pdc']:.2f} with {int(p['high_risk_med_count'])} "
@@ -270,7 +311,7 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             suggested_action="Pharmacist-led medication review; consider 90-day fills, blister packs or delivery.",
             evidence={"pdc": p["medication_adherence_pdc"], "high_risk_meds": p["high_risk_med_count"]})
 
-    if p["medication_count"] >= 15:
+    if has("medication_count") and p["medication_count"] >= 15:
         add(code="SEVERE_POLYPHARMACY", severity="warning",
             title="Severe polypharmacy",
             detail=f"{int(p['medication_count'])} active medications materially raises interaction and error risk.",
@@ -278,7 +319,7 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             suggested_action="Comprehensive medication review and deprescribing assessment.",
             evidence={"medication_count": p["medication_count"]})
 
-    if p["opioid_therapy"] == 1 and p["substance_use_disorder"] == 1:
+    if has("opioid_therapy", "substance_use_disorder") and p["opioid_therapy"] == 1 and p["substance_use_disorder"] == 1:
         add(code="OPIOID_WITH_SUD", severity="critical",
             title="Long-term opioid therapy with substance use disorder",
             detail="Concurrent long-term opioid therapy and a documented substance use disorder.",
@@ -286,7 +327,9 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             suggested_action="Care-plan review with pain management and behavioural health; confirm naloxone access.",
             evidence={})
 
-    if p["housing_instability"] == 1 and (p["heart_failure"] == 1 or p["copd"] == 1 or p["ckd_stage4_plus"] == 1):
+    if has("housing_instability", "heart_failure", "copd", "ckd_stage4_plus") and (
+            p["housing_instability"] == 1
+            and (p["heart_failure"] == 1 or p["copd"] == 1 or p["ckd_stage4_plus"] == 1)):
         add(code="UNSTABLE_HOUSING_WITH_ACUTE_CONDITION", severity="critical",
             title="Unstable housing with a condition needing controlled conditions",
             detail="Housing instability alongside a condition that depends on refrigeration, electricity, rest or dialysis access.",
@@ -294,10 +337,10 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             suggested_action="Immediate housing navigation referral; check medication storage and equipment power needs.",
             evidence={})
 
-    social_count = sum(int(p[k]) for k in
-                       ("housing_instability", "food_insecurity", "transportation_barrier",
-                        "social_isolation", "financial_strain", "limited_health_literacy"))
-    if social_count >= 3:
+    social_fields = ("housing_instability", "food_insecurity", "transportation_barrier",
+                     "social_isolation", "financial_strain", "limited_health_literacy")
+    social_count = sum(int(p[k]) for k in social_fields if k in p)
+    if has(*social_fields) and social_count >= 3:
         add(code="COMPOUND_SOCIAL_RISK", severity="warning",
             title="Compound social risk",
             detail=f"{social_count} concurrent unmet social needs recorded.",
@@ -305,7 +348,7 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             suggested_action="Community health worker referral and closed-loop social service referrals.",
             evidence={"social_risk_count": social_count})
 
-    if p["transportation_barrier"] == 1 and p["missed_appointments_12mo"] >= 3:
+    if has("transportation_barrier", "missed_appointments_12mo") and p["transportation_barrier"] == 1 and p["missed_appointments_12mo"] >= 3:
         add(code="TRANSPORT_DRIVEN_GAPS", severity="warning",
             title="Transportation barrier driving missed care",
             detail=f"{int(p['missed_appointments_12mo'])} missed appointments alongside a documented transport barrier.",
@@ -313,7 +356,7 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             suggested_action="Enrol in non-emergency medical transport; offer telehealth for suitable visits.",
             evidence={"missed_appointments_12mo": p["missed_appointments_12mo"]})
 
-    if p["has_primary_care"] == 0 and p["chronic_condition_count"] >= 2:
+    if has("has_primary_care", "chronic_condition_count") and p["has_primary_care"] == 0 and p["chronic_condition_count"] >= 2:
         add(code="UNMANAGED_MULTIMORBIDITY", severity="critical",
             title="Multiple chronic conditions without primary care",
             detail=f"{int(p['chronic_condition_count'])} chronic conditions with no established primary care relationship.",
@@ -321,7 +364,8 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             suggested_action="Assign a primary care provider and book an initial visit within 14 days.",
             evidence={"chronic_condition_count": p["chronic_condition_count"]})
 
-    if p["falls_12mo"] >= 2 and (p["lives_alone"] == 1 or p["caregiver_support"] == 0):
+    if has("falls_12mo", "lives_alone", "caregiver_support") and (
+            p["falls_12mo"] >= 2 and (p["lives_alone"] == 1 or p["caregiver_support"] == 0)):
         add(code="FALL_RISK_ALONE", severity="warning",
             title="Repeat falls with limited support at home",
             detail=f"{int(p['falls_12mo'])} falls in 12 months with limited in-home support.",
@@ -329,7 +373,7 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             suggested_action="Home safety evaluation, PT referral and personal emergency response system.",
             evidence={"falls_12mo": p["falls_12mo"]})
 
-    if p["serious_mental_illness"] == 1 and p["social_isolation"] == 1:
+    if has("serious_mental_illness", "social_isolation") and p["serious_mental_illness"] == 1 and p["social_isolation"] == 1:
         add(code="SMI_WITH_ISOLATION", severity="warning",
             title="Serious mental illness with social isolation",
             detail="Behavioural health need combined with limited social contact.",
@@ -337,7 +381,7 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             suggested_action="Behavioural health outreach and peer support connection.",
             evidence={})
 
-    if p["cognitive_impairment"] == 1 and p["medication_count"] >= 8 and p["caregiver_support"] == 0:
+    if has("cognitive_impairment", "medication_count", "caregiver_support") and p["cognitive_impairment"] == 1 and p["medication_count"] >= 8 and p["caregiver_support"] == 0:
         add(code="COGNITIVE_MED_MANAGEMENT", severity="critical",
             title="Complex medication regimen with cognitive impairment and no caregiver",
             detail="Self-administration of a complex regimen is unlikely to be reliable without support.",
@@ -345,7 +389,9 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
             suggested_action="Arrange supervised medication administration or caregiver support.",
             evidence={"medication_count": p["medication_count"]})
 
-    if p["food_insecurity"] == 1 and (p["diabetes_complicated"] == 1 or p["heart_failure"] == 1):
+    if has("food_insecurity", "diabetes_complicated", "heart_failure") and (
+            p["food_insecurity"] == 1
+            and (p["diabetes_complicated"] == 1 or p["heart_failure"] == 1)):
         add(code="FOOD_INSECURITY_DIET_SENSITIVE", severity="warning",
             title="Food insecurity with a diet-sensitive condition",
             detail="Diabetes or heart failure control depends directly on consistent, appropriate nutrition.",
@@ -356,3 +402,13 @@ def red_flags(p: dict[str, Any]) -> list[RedFlag]:
     order = {"critical": 0, "warning": 1, "advisory": 2}
     flags.sort(key=lambda f: order[f.severity])
     return flags
+
+
+def skipped_rules(record: dict[str, Any]) -> list[str]:
+    """Rules that could not be evaluated because their inputs were not collected.
+
+    Surfaced in the UI so a care manager knows the difference between
+    "we checked and it is fine" and "nobody asked".
+    """
+    return sorted(code for code, fields in RULE_REQUIREMENTS.items()
+                  if not all(field in record for field in fields))

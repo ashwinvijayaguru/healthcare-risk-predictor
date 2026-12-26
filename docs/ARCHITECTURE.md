@@ -26,7 +26,7 @@ and every other component imports it.
 │  FastAPI                                                             │
 │  ┌────────────┐ ┌───────────┐ ┌────────────┐ ┌──────────────────┐    │
 │  │ validation │ │  scoring  │ │ explainer  │ │ narrative        │    │
-│  │ (Pydantic) │ │ (bundle)  │ │ (Shapley)  │ │ Claude→template  │    │
+│  │ (Pydantic) │ │ (profile) │ │ (Shapley)  │ │ OpenAI→template  │    │
 │  └────────────┘ └───────────┘ └────────────┘ └──────────────────┘    │
 │  ┌──────────────────────────────────────────────────────────────┐    │
 │  │ red-flag rules — evaluated independently of the model score   │    │
@@ -47,7 +47,7 @@ and every other component imports it.
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-## The five decisions that shape this design
+## The six decisions that shape this design
 
 ### 1. One feature contract, imported everywhere
 
@@ -61,7 +61,21 @@ misbehaves in production. `ml/features.py` is the only implementation of feature
 construction, it holds no fitted state, and it is row-independent. A test scores
 a row alone and inside a batch and asserts the vectors are identical.
 
-### 2. Red flags are computed separately from the score
+### 2. A model declares what it cannot see
+
+Two models are served side by side with different input contracts. The bundle
+records its **feature profile**, and everything downstream reads it: the form
+schema serves only that profile's fields, the scorer rejects a mismatched
+payload with 422 rather than imputing, the explainer reads `bundle["feature_names"]`
+rather than a module constant, and the red-flag engine **skips** rules whose
+inputs were never collected.
+
+That last one is the point. Defaulting `housing_instability` to 0 for a model
+trained on a dataset that has no housing field would report "no housing risk" for
+a patient nobody asked. The API returns `rules_not_assessed` and the UI prints
+"11 checks could not be run". A false reassurance is worse than a gap.
+
+### 3. Red flags are computed separately from the score
 
 The rule engine in `ml/explain.py` never reads the model output. A patient on an
 anticoagulant with a 0.42 adherence ratio gets a critical flag whether the model
@@ -77,7 +91,7 @@ care gaps, unmanaged multimorbidity, repeat falls without support, SMI with
 isolation, cognitive impairment with a complex regimen, and food insecurity with
 a diet-sensitive condition.
 
-### 3. Explanations are exact, not narrated
+### 4. Explanations are exact, not narrated
 
 Driver attributions are Shapley values — closed-form for the linear pipeline,
 TreeSHAP for the boosted model — not a plausible-sounding story assembled after
@@ -91,12 +105,17 @@ the fact from feature values. Two consequences the implementation handles:
 - **Binary features carry explicit absent-state labels.** A feature at 0 shows
   as "No established primary care provider", never as its affirmative name.
 
-### 4. The LLM is the enhancement, the template is the floor
+### 5. The LLM is the enhancement, the template is the floor
 
-The patient narrative has two providers behind one interface. `ClaudeNarrator`
-sends **only the already-computed structured facts** — never free text, never
-the raw record — with instructions to rephrase and not to add. The output is
-validated field by field, including a banned-term check, before use.
+The patient narrative has two providers behind one interface. `OpenAINarrator`
+calls Chat Completions in JSON mode and sends **only the already-computed
+structured facts** — never free text, never the raw record — with instructions to
+rephrase and not to add. The output is validated field by field, including a
+banned-term check and a truncation check, before use.
+
+JSON mode is used rather than a strict `json_schema`, because schema support
+varies by model and the validator has to run regardless; a strict schema the
+configured model does not support fails the entire call instead of degrading.
 
 `TemplateNarrator` is deterministic, needs no network and produces a complete
 summary. If the key is absent, the call times out, or validation fails, the
@@ -104,7 +123,7 @@ service falls back silently and the user still gets a correct summary. A
 patient-facing health feature that can go blank because a third-party API had a
 bad minute is not a production feature.
 
-### 5. The database has nowhere to put PHI
+### 6. The database has nowhere to put PHI
 
 Not a policy promise — a structural one. There is no name, DOB, MRN, phone,
 email or address column in any table, ages above 89 are capped before writing,
@@ -125,8 +144,10 @@ append-only, enforced by a trigger, because they are an audit record.
 7. **Narrate** — Claude if configured, template otherwise.
 8. **Persist** — assessment, drivers, flags and an audit row in one transaction.
 
-Measured end-to-end latency is 50–80 ms with the template narrator. With the LLM
-narrator, expect 2–5 s dominated by the API call.
+Measured end-to-end latency is 36–42 ms warm with the template narrator. The
+first request to a LightGBM-backed profile costs ~570 ms because building the
+TreeExplainer walks the whole ensemble; it is cached on the bundle thereafter.
+With the OpenAI narrator, expect 2–5 s dominated by the API call.
 
 ## Probability bounds
 

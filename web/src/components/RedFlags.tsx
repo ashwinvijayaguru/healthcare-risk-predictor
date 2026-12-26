@@ -11,7 +11,15 @@ const SEVERITY_LABEL: Record<string, string> = {
  * suppresses a flag: the model can drift or simply be wrong, and a patient on
  * an anticoagulant with a 0.4 adherence ratio still needs a phone call.
  */
-export default function RedFlags({ flags }: { flags: RedFlag[] }) {
+export default function RedFlags({
+  flags,
+  notAssessed = [],
+  hasSdoh = true,
+}: {
+  flags: RedFlag[];
+  notAssessed?: string[];
+  hasSdoh?: boolean;
+}) {
   const critical = flags.filter((f) => f.severity === "critical").length;
 
   return (
@@ -42,6 +50,22 @@ export default function RedFlags({ flags }: { flags: RedFlag[] }) {
               </div>
             </div>
           ))
+        )}
+
+        {notAssessed.length > 0 && (
+          <div className="unchecked">
+            <h3>{notAssessed.length} checks could not be run</h3>
+            <p>
+              This model is trained on a data source that does not record
+              {hasSdoh ? " these fields" : " social circumstances"}, so these rules were
+              not evaluated. That is different from checking them and finding nothing.
+            </p>
+            <ul>
+              {notAssessed.map((code) => (
+                <li key={code}>{code.toLowerCase().replace(/_/g, " ")}</li>
+              ))}
+            </ul>
+          </div>
         )}
       </div>
     </div>

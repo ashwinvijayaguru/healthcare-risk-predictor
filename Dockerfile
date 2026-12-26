@@ -17,7 +17,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY ml/ ./ml/
-RUN python -m ml.generate_cohort --n 60000 && python -m ml.train
+# Both models: the synthetic cohort and the real public dataset. Fetching the
+# UCI file means this build stage needs network access.
+RUN python -m ml.generate_cohort --n 60000 \
+ && python -m ml.train \
+ && python -m ml.ingest.uci_diabetes \
+ && python -m ml.train --data data/cohort_public.parquet --profile public_clinical
 
 # ---------- stage 3: runtime ----------
 FROM python:3.12-slim
