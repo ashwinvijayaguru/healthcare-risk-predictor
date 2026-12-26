@@ -45,7 +45,14 @@ RUN mkdir -p /app/data && chown -R app:app /app
 USER app
 
 EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -fsS http://localhost:8000/api/v1/health || exit 1
 
-CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+# Cloud Run, Render and Railway all inject the port to listen on as $PORT and
+# will mark the service unhealthy if the process binds a fixed port instead.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+  CMD curl -fsS "http://localhost:${PORT:-8000}/api/v1/health" || exit 1
+
+# One worker by default. Each worker imports numpy, pandas, scikit-learn,
+# LightGBM and SHAP and loads both model bundles, which is roughly 400-500 MB
+# resident; two workers on a 512 MB instance is an out-of-memory crash loop.
+# Raise WEB_CONCURRENCY only alongside the instance memory.
+CMD ["sh", "-c", "exec uvicorn api.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-1}"]

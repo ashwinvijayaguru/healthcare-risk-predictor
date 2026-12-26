@@ -49,7 +49,8 @@ Quote the real number to a client.
 | [`docs/MODEL_CARD_PUBLIC.md`](docs/MODEL_CARD_PUBLIC.md) | **Real-data model** — performance, the leak found and fixed, limits |
 | [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md) | Synthetic model — performance, calibration, subgroups |
 | [`docs/DATASETS.md`](docs/DATASETS.md) | What trained it, what to swap in, the PHI position |
-| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Running it, and the production checklist |
+| [`docs/DEPLOY_VERCEL.md`](docs/DEPLOY_VERCEL.md) | **Deploying** — Vercel frontend + container API, step by step |
+| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Running it locally, and the production checklist |
 | [`db/schema.sql`](db/schema.sql) | Canonical PostgreSQL DDL with views |
 
 ## Project structure

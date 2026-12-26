@@ -16,6 +16,11 @@ import {
 } from "./lib/api";
 import type { Assessment, FormSchema, Intake, ModelInfo, Profile } from "./lib/types";
 
+/** A deployed visitor must never be told to run a terminal command. */
+const isLocalDev =
+  typeof window !== "undefined" &&
+  ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+
 export default function App() {
   const [profile, setProfile] = useState<Profile>("public_clinical");
   const [schema, setSchema] = useState<FormSchema | null>(null);
@@ -91,6 +96,15 @@ export default function App() {
 
   return (
     <div className="shell">
+      {/* The deployed demo is public and ungated, so what this is has to be the
+          first thing a stranger reads — above all, that the form is not a place
+          to type real patient information. */}
+      <div className="demo-bar" role="note">
+        <strong>Demonstration only.</strong> Trained on public research and synthetic data,
+        not clinically validated, and not for use in care decisions.{" "}
+        <span>Do not enter real patient information.</span>
+      </div>
+
       <header className="masthead">
         <div>
           <h1>Care Risk Console</h1>
@@ -173,9 +187,18 @@ export default function App() {
         <div className="column column--results">
           {bootError && (
             <div className="notice">
-              <strong>The API is not responding.</strong>
-              {bootError}. Start it with <code>uvicorn api.main:app --reload</code> and reload
-              this page.
+              <strong>The scoring service is not responding.</strong>
+              {isLocalDev ? (
+                <>
+                  {bootError}. Start it with <code>uvicorn api.main:app --reload</code> and
+                  reload this page.
+                </>
+              ) : (
+                <>
+                  Nothing you did caused this. The service may be starting up — wait a few
+                  seconds and reload.
+                </>
+              )}
             </div>
           )}
 

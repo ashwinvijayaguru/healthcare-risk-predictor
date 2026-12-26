@@ -1,0 +1,50 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+
+  "//": [
+    "Set the Vercel project's Root Directory to 'web' so this file is found and",
+    "Vite is auto-detected. Then replace API_HOST below with the URL of the",
+    "container running the Python API, with no trailing slash.",
+    "",
+    "The rewrite keeps the browser on one origin, so there is no CORS to",
+    "configure and preview deployments work without whitelisting their random",
+    "URLs. The alternative is to drop the rewrite and set VITE_API_BASE to the",
+    "API's URL, which does need SURISK_CORS_ORIGINS set on the API."
+  ],
+
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://superutilizer-api-523248194319.us-west1.run.app/api/:path*"
+    }
+  ],
+
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "X-Frame-Options", "value": "DENY" },
+        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
+        {
+          "key": "Permissions-Policy",
+          "value": "geolocation=(), microphone=(), camera=()"
+        },
+        {
+          "//": "The page is a demo of a clinical model and must not be indexed.",
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
+    {
+      "source": "/assets/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    }
+  ]
+}
