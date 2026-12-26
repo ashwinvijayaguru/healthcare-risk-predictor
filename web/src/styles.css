@@ -650,3 +650,21 @@ button, input, select { font: inherit; color: inherit; }
   color: var(--slate);
 }
 @media (max-width: 640px) { .unchecked ul { columns: 1; } }
+
+/* -------------------------------------------------------------- demo bar */
+/* The public deployment has no gate, so this states what the page is before
+   anyone reads anything else. Ochre rather than red: accurate, not alarming. */
+.demo-bar {
+  padding: 9px var(--space-5);
+  background: #3a2f17;
+  color: #f3e6cd;
+  font-size: 13px;
+  line-height: 1.45;
+  border-bottom: 1px solid #6b5522;
+}
+.demo-bar strong { color: #ffd98a; font-weight: 600; }
+.demo-bar span { color: #ffb9a0; }
+
+@media (max-width: 640px) {
+  .demo-bar { padding: 9px var(--space-4); font-size: 12px; }
+}
