@@ -26,6 +26,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from pathlib import Path
+
 import joblib
 import lightgbm as lgb
 import numpy as np
@@ -50,7 +52,7 @@ from ml.config import (
     MODEL_VERSION,
     TIER_ORDER,
 )
-from ml.features import MODEL_FEATURE_NAMES, build_feature_frame
+from ml.features import build_feature_frame, model_features
 
 log = logging.getLogger(__name__)
 
@@ -143,17 +145,26 @@ def calibration_bins(y_true: np.ndarray, y_prob: np.ndarray, bins: int = 10) -> 
 
 def subgroup_metrics(y_true: np.ndarray, y_prob: np.ndarray, raw: pd.DataFrame) -> dict[str, dict[str, float]]:
     """Fairness check. A model used for outreach must not be blind in a subgroup."""
-    groups = {
+    groups: dict[str, Any] = {
         "age_18_44": raw["age"] < 45,
         "age_45_64": (raw["age"] >= 45) & (raw["age"] < 65),
         "age_65_plus": raw["age"] >= 65,
-        "medicaid_or_uninsured": raw["uninsured_or_medicaid"] == 1,
-        "commercial_or_medicare": raw["uninsured_or_medicaid"] == 0,
-        "high_deprivation_area": raw["area_deprivation_index"] >= 75,
-        "low_deprivation_area": raw["area_deprivation_index"] < 25,
-        "any_social_risk": raw[["housing_instability", "food_insecurity", "transportation_barrier"]].max(axis=1) == 1,
-        "no_social_risk": raw[["housing_instability", "food_insecurity", "transportation_barrier"]].max(axis=1) == 0,
     }
+    # Social subgroups only exist when the training source carried social data.
+    if "uninsured_or_medicaid" in raw.columns:
+        groups["medicaid_or_uninsured"] = raw["uninsured_or_medicaid"] == 1
+        groups["commercial_or_medicare"] = raw["uninsured_or_medicaid"] == 0
+    if "area_deprivation_index" in raw.columns:
+        groups["high_deprivation_area"] = raw["area_deprivation_index"] >= 75
+        groups["low_deprivation_area"] = raw["area_deprivation_index"] < 25
+    social = [c for c in ("housing_instability", "food_insecurity", "transportation_barrier")
+              if c in raw.columns]
+    if social:
+        groups["any_social_risk"] = raw[social].max(axis=1) == 1
+        groups["no_social_risk"] = raw[social].max(axis=1) == 0
+    if "prior_30d_readmission" in raw.columns:
+        groups["prior_readmission"] = raw["prior_30d_readmission"] == 1
+        groups["no_prior_readmission"] = raw["prior_30d_readmission"] == 0
     out: dict[str, dict[str, float]] = {}
     for name, mask in groups.items():
         m = mask.to_numpy()
@@ -252,10 +263,13 @@ def _calibrate(estimator, X_cal: pd.DataFrame, y_cal: np.ndarray):
     return calibrated.fit(X_cal, y_cal)
 
 
-def train(data_path: str, seed: int = 20241118) -> dict[str, Any]:
+def train(data_path: str, seed: int = 20241118, profile: str = "full",
+          out_path: str | None = None) -> dict[str, Any]:
     frame = pd.read_parquet(data_path)
     y = frame[TARGET].to_numpy()
-    X = build_feature_frame(frame)
+    X = build_feature_frame(frame, profile)
+    feature_names = model_features(profile)
+    log.info("profile %s: %d features, %d rows", profile, len(feature_names), len(frame))
 
     # Three-way split: fit / calibrate + threshold / untouched holdout.
     X_fit, X_tmp, y_fit, y_tmp, raw_fit, raw_tmp = train_test_split(
@@ -342,15 +356,17 @@ def train(data_path: str, seed: int = 20241118) -> dict[str, Any]:
     }
 
     if selected_name == "lightgbm":
-        importance = pd.Series(booster.booster_.feature_importance("gain"), index=MODEL_FEATURE_NAMES)
+        importance = pd.Series(booster.booster_.feature_importance("gain"), index=feature_names)
     else:
-        importance = pd.Series(np.abs(baseline.named_steps["clf"].coef_[0]), index=MODEL_FEATURE_NAMES)
+        importance = pd.Series(np.abs(baseline.named_steps["clf"].coef_[0]), index=feature_names)
     importance = importance.sort_values(ascending=False)
 
     metrics = {
         "model_name": MODEL_NAME,
         "model_version": MODEL_VERSION,
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "profile": profile,
+        "data_path": str(data_path),
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "training_rows": int(len(X_fit)),
         "best_iteration": int(booster.best_iteration_ or LGB_PARAMS["n_estimators"]),
@@ -382,7 +398,8 @@ def train(data_path: str, seed: int = 20241118) -> dict[str, Any]:
         # runner-up makes challenger comparisons reproducible after the fact.
         "booster": booster,
         "baseline_pipeline": baseline,
-        "feature_names": list(MODEL_FEATURE_NAMES),
+        "feature_names": list(feature_names),
+        "profile": profile,
         "tier_cuts": cuts,
         "probability_bounds": bounds,
         "model_name": MODEL_NAME,
@@ -393,13 +410,15 @@ def train(data_path: str, seed: int = 20241118) -> dict[str, Any]:
         # Population reference values power the "compared with similar members"
         # line in the clinician panel.
         "population_reference": {
-            name: float(np.median(X[name])) for name in MODEL_FEATURE_NAMES
+            name: float(np.median(X[name])) for name in feature_names
         },
         "base_rate": float(y.mean()),
     }
-    joblib.dump(bundle, ARTIFACT_DIR / "model.joblib")
-    (ARTIFACT_DIR / "metrics.json").write_text(json.dumps(metrics, indent=2))
-    log.info("saved model bundle -> %s", ARTIFACT_DIR / "model.joblib")
+    suffix = "" if profile == "full" else f"_{profile}"
+    model_file = Path(out_path) if out_path else ARTIFACT_DIR / f"model{suffix}.joblib"
+    joblib.dump(bundle, model_file)
+    (ARTIFACT_DIR / f"metrics{suffix}.json").write_text(json.dumps(metrics, indent=2))
+    log.info("saved model bundle -> %s", model_file)
     return metrics
 
 
@@ -407,10 +426,12 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", default=str(DATA_DIR / "cohort.parquet"))
     parser.add_argument("--seed", type=int, default=20241118)
+    parser.add_argument("--profile", default="full", choices=["full", "public_clinical"])
+    parser.add_argument("--out", default=None, help="model bundle path")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
-    metrics = train(args.data, args.seed)
+    metrics = train(args.data, args.seed, args.profile, args.out)
     h = metrics["holdout"]
     log.info("holdout  AUROC=%.4f  AUPRC=%.4f  Brier=%.4f", h["roc_auc"], h["pr_auc"], h["brier"])
     log.info("selected=%s  runner-up %s AUROC=%.4f",

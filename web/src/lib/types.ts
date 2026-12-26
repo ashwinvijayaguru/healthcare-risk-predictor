@@ -17,7 +17,14 @@ export interface FormGroup {
   fields: FieldSpec[];
 }
 
+export type Profile = "full" | "public_clinical";
+
 export interface FormSchema {
+  profile: Profile;
+  profile_label: string;
+  profile_caveat: string;
+  has_sdoh: boolean;
+  available_profiles: Profile[];
   groups: FormGroup[];
   tiers: { key: Tier; label: string; action: string; patient_line: string }[];
   outcome_definition: string;
@@ -70,6 +77,11 @@ export interface Assessment {
   protective_factors: Driver[];
   group_attribution: Record<string, number>;
   red_flags: RedFlag[];
+  rules_not_assessed: string[];
+  profile: Profile;
+  profile_label: string;
+  profile_caveat: string;
+  has_sdoh: boolean;
   clinician_summary: string;
   patient_summary: PatientSummary;
   model_name: string;
@@ -82,6 +94,12 @@ export interface Assessment {
 export interface ModelInfo {
   model_name: string;
   model_version: string;
+  profile: Profile;
+  profile_label: string;
+  profile_source: string;
+  profile_caveat: string;
+  has_sdoh: boolean;
+  available_profiles: Profile[];
   estimator_kind: string;
   trained_at: string;
   tier_cuts: Record<string, number>;

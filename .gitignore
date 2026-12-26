@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+data/*.parquet
+data/raw/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+artifacts/*.joblib
+artifacts/*.json
+node_modules/
+web/dist/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/

@@ -3,7 +3,8 @@
 Two providers behind one interface:
 
 * ``TemplateNarrator`` - deterministic, always available, no network, no cost.
-* ``ClaudeNarrator`` - calls the Anthropic API for warmer, better-organised prose.
+* ``OpenAINarrator`` - calls the OpenAI Chat Completions API for warmer,
+  better-organised prose.
 
 The template provider is the floor, not a stub. If the API key is absent, the
 call times out, the response fails to parse, or the model returns something that
@@ -122,8 +123,15 @@ class TemplateNarrator:
         }
 
 
-class ClaudeNarrator:
-    """LLM-written summary, constrained to the facts and validated on return."""
+class OpenAINarrator:
+    """LLM-written summary, constrained to the facts and validated on return.
+
+    Uses JSON mode (``response_format={"type": "json_object"}``) rather than a
+    strict json_schema, because support for strict schemas varies by model and
+    the validator downstream has to run regardless. JSON mode plus validation
+    degrades predictably; a strict schema that the configured model does not
+    support fails the whole call.
+    """
 
     source = "llm"
 
@@ -152,28 +160,41 @@ class ClaudeNarrator:
 
     def generate(self, intake: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         payload = {
-            "model": self.settings.anthropic_model,
-            "max_tokens": self.settings.llm_max_tokens,
-            "system": SYSTEM_PROMPT,
-            "messages": [{
-                "role": "user",
-                "content": json.dumps(self._facts(intake, result), indent=2),
-            }],
+            "model": self.settings.openai_model,
+            "max_completion_tokens": self.settings.llm_max_tokens,
+            "response_format": {"type": "json_object"},
+            # Deterministic-ish: this is a rewriting task, not a creative one,
+            # and two clinicians looking at the same member should not get
+            # materially different summaries.
+            "temperature": 0.3,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user",
+                 "content": json.dumps(self._facts(intake, result), indent=2)},
+            ],
         }
+        headers = {
+            "Authorization": f"Bearer {self.settings.openai_api_key or ''}",
+            "Content-Type": "application/json",
+        }
+        if self.settings.openai_organization:
+            headers["OpenAI-Organization"] = self.settings.openai_organization
+
         response = httpx.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": self.settings.anthropic_api_key or "",
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
+            f"{self.settings.openai_base_url.rstrip('/')}/chat/completions",
+            headers=headers,
             json=payload,
             timeout=self.settings.llm_timeout_seconds,
         )
         response.raise_for_status()
         data = response.json()
-        text = "".join(block.get("text", "") for block in data.get("content", [])
-                       if block.get("type") == "text").strip()
+        choice = (data.get("choices") or [{}])[0]
+        if choice.get("finish_reason") == "length":
+            # A truncated summary is worse than a complete templated one.
+            raise ValueError("OpenAI response truncated before the JSON closed")
+        text = (choice.get("message", {}).get("content") or "").strip()
+        if not text:
+            raise ValueError("OpenAI returned an empty message")
         parsed = _parse_json_object(text)
         _validate_narrative(parsed)
         parsed["source"] = self.source
@@ -232,9 +253,9 @@ def _validate_narrative(parsed: dict[str, Any]) -> None:
 def build_patient_summary(intake: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     """Try the LLM, fall back to the template. Never raises."""
     settings = get_settings()
-    if settings.anthropic_api_key:
+    if settings.openai_api_key:
         try:
-            return ClaudeNarrator().generate(intake, result)
+            return OpenAINarrator().generate(intake, result)
         except Exception as exc:  # noqa: BLE001 - degradation must be total
             log.warning("LLM narrative unavailable (%s: %s); using template",
                         type(exc).__name__, exc)
@@ -242,4 +263,5 @@ def build_patient_summary(intake: dict[str, Any], result: dict[str, Any]) -> dic
 
 
 def narrative_provider_name() -> str:
-    return "claude" if get_settings().anthropic_api_key else "template"
+    settings = get_settings()
+    return f"openai:{settings.openai_model}" if settings.openai_api_key else "template"

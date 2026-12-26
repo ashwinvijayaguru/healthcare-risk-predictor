@@ -9,18 +9,26 @@ The tests that matter most here are not the happy paths. They are:
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
 from api.main import app
-from api.narrative import TemplateNarrator, _parse_json_object, _validate_narrative
+from api.narrative import (
+    OpenAINarrator,
+    TemplateNarrator,
+    _parse_json_object,
+    _validate_narrative,
+    narrative_provider_name,
+)
 from api.schemas import ClinicalIntake, assert_contract_alignment
 from api.scoring import RiskScorer
-from ml.config import FEATURE_NAMES
-from ml.explain import red_flags
-from ml.features import build_feature_frame
+from ml.config import FEATURE_NAMES, FEATURE_PROFILES
+from ml.explain import red_flags, skipped_rules
+from ml.features import build_feature_frame, model_features
 from ml.generate_cohort import build_cohort
 
 LOW_RISK = {
@@ -56,15 +64,51 @@ def client():
         yield c
 
 
+PUBLIC_RISK = {
+    "age": 72, "ed_visits_12mo": 2, "inpatient_admits_12mo": 1, "inpatient_days_12mo": 4,
+    "outpatient_visits_12mo": 1, "chronic_condition_count": 9, "charlson_index": 6,
+    "heart_failure": 1, "copd": 1, "diabetes_complicated": 1, "ckd_any": 1,
+    "chronic_liver_disease": 0, "cancer_active": 0, "serious_mental_illness": 0,
+    "substance_use_disorder": 0, "cognitive_impairment": 0, "mobility_impairment": 1,
+    "medication_count": 21, "high_risk_med_count": 3, "medication_changed": 1,
+    "on_diabetes_medication": 1, "lab_procedures": 62, "procedures": 2,
+    "length_of_stay": 9, "a1c_tested": 1, "a1c_high": 1,
+}
+
+
 @pytest.fixture(scope="module")
 def scorer():
-    return RiskScorer.instance()
+    return RiskScorer.instance("full")
+
+
+@pytest.fixture(scope="module")
+def public_scorer():
+    return RiskScorer.instance("public_clinical")
 
 
 # ----------------------------------------------------------------- contract
 def test_api_schema_matches_training_contract():
     assert_contract_alignment()
-    assert set(ClinicalIntake.model_fields) == set(FEATURE_NAMES)
+    # Every full-contract feature is still accepted; the extras are the
+    # public-data profile's own fields, which are optional.
+    assert set(FEATURE_NAMES).issubset(set(ClinicalIntake.model_fields))
+
+
+def test_every_profile_is_expressible_through_the_api():
+    fields = set(ClinicalIntake.model_fields)
+    for profile, names in FEATURE_PROFILES.items():
+        assert set(names).issubset(fields), f"{profile} needs fields the API cannot accept"
+
+
+def test_public_feature_builder_is_row_independent():
+    import pandas as pd
+
+    from ml.ingest.uci_diabetes import load
+    cohort = pd.read_parquet("data/cohort_public.parquet").head(200)
+    batch = build_feature_frame(cohort, "public_clinical")
+    for idx in (0, 7, 150):
+        single = build_feature_frame(cohort.iloc[[idx]].reset_index(drop=True), "public_clinical")
+        np.testing.assert_allclose(single.to_numpy()[0], batch.to_numpy()[idx], rtol=1e-9)
 
 
 def test_feature_builder_is_row_independent():
@@ -78,6 +122,52 @@ def test_feature_builder_is_row_independent():
     for idx in (0, 17, 199):
         single = build_feature_frame(cohort.iloc[[idx]].reset_index(drop=True))
         np.testing.assert_allclose(single.to_numpy()[0], batch.to_numpy()[idx], rtol=1e-9)
+
+
+# ------------------------------------------------------- profile isolation
+def test_public_profile_contains_no_social_features():
+    """The core guarantee of the public-data model: it cannot see social risk.
+
+    If a social feature ever appears in this profile it means something is
+    backfilling values the UCI dataset does not contain.
+    """
+    social = {"housing_instability", "food_insecurity", "transportation_barrier",
+              "social_isolation", "financial_strain", "uninsured_or_medicaid",
+              "caregiver_support", "area_deprivation_index", "limited_health_literacy",
+              "sdoh_burden_count", "sdoh_burden_severe"}
+    assert social.isdisjoint(set(model_features("public_clinical")))
+    assert social.issubset(set(model_features("full")))
+
+
+def test_public_model_declares_no_sdoh(public_scorer):
+    assert public_scorer.profile_meta["has_sdoh"] is False
+    assert "social" in public_scorer.profile_meta["caveat"].lower()
+
+
+def test_public_model_excludes_outcome_derived_feature():
+    """UCI's `readmitted` is outcome data. If it reappears as a feature the
+    model leaks the label and holdout AUROC inflates by roughly 9 points."""
+    assert "prior_30d_readmission" not in FEATURE_PROFILES["public_clinical"]
+
+
+def test_public_model_scores(public_scorer):
+    result = public_scorer.score(PUBLIC_RISK)
+    assert 0.0 < result["risk_score"] < 1.0
+    assert result["has_sdoh"] is False
+    assert result["group_attribution"].get("sdoh", 0.0) == 0.0
+
+
+def test_rules_report_what_they_could_not_check():
+    """A rule with no data must be reported as unassessed, never as 'clear'."""
+    skipped = skipped_rules(PUBLIC_RISK)
+    assert "COMPOUND_SOCIAL_RISK" in skipped
+    assert "UNSTABLE_HOUSING_WITH_ACUTE_CONDITION" in skipped
+    # ...and a rule whose inputs ARE present still fires normally.
+    assert "SEVERE_POLYPHARMACY" in {f.code for f in red_flags(PUBLIC_RISK)}
+
+
+def test_no_rules_skipped_on_full_profile():
+    assert skipped_rules(HIGH_RISK) == []
 
 
 def test_feature_builder_rejects_missing_features():
@@ -196,6 +286,22 @@ def test_narrative_validator_rejects_incomplete_output():
         _validate_narrative({"headline": "h", "body": "b"})
 
 
+def test_openai_payload_sends_only_derived_facts(scorer):
+    """The LLM must never receive the raw record - only computed facts."""
+    facts = OpenAINarrator()._facts(HIGH_RISK, scorer.score(HIGH_RISK))
+    blob = json.dumps(facts).lower()
+    for leaked in ("external_ref", "charlson", "area_deprivation_index", "pdc"):
+        assert leaked not in blob
+    assert set(facts) <= {
+        "age", "risk_level", "people_out_of_100_with_similar_history",
+        "what_the_care_team_plans_to_do", "main_factors",
+        "things_working_in_their_favour", "safety_concerns"}
+
+
+def test_provider_reports_template_without_a_key():
+    assert narrative_provider_name() == "template"
+
+
 def test_narrative_parser_tolerates_code_fences():
     assert _parse_json_object('```json\n{"a": 1}\n```') == {"a": 1}
 
@@ -215,7 +321,8 @@ def test_health_endpoint(client):
 
 def test_assessment_round_trip(client):
     response = client.post("/api/v1/assessments",
-                           json={"patient": {"external_ref": "TEST-RT"}, "intake": HIGH_RISK})
+                           json={"patient": {"external_ref": "TEST-RT"}, "intake": HIGH_RISK,
+                                 "profile": "full"})
     assert response.status_code == 201
     body = response.json()
     assert body["risk_tier"] in {"low", "rising", "high", "very_high"}
@@ -228,33 +335,55 @@ def test_assessment_round_trip(client):
 def test_assessment_can_skip_persistence(client):
     body = client.post("/api/v1/assessments",
                        json={"patient": {"external_ref": "TEST-NP"}, "intake": LOW_RISK,
-                             "persist": False}).json()
+                             "profile": "full", "persist": False}).json()
     assert body["assessment_id"] is None
 
 
-def test_form_schema_covers_every_feature(client):
-    schema = client.get("/api/v1/form-schema").json()
-    fields = {f["name"] for group in schema["groups"] for f in group["fields"]}
-    assert fields == set(FEATURE_NAMES)
+def test_form_schema_matches_the_requested_profile(client):
+    full = client.get("/api/v1/form-schema?profile=full").json()
+    assert {f["name"] for g in full["groups"] for f in g["fields"]} == set(FEATURE_NAMES)
+    assert full["has_sdoh"] is True
+
+    public = client.get("/api/v1/form-schema?profile=public_clinical").json()
+    fields = {f["name"] for g in public["groups"] for f in g["fields"]}
+    assert fields == set(FEATURE_PROFILES["public_clinical"])
+    assert public["has_sdoh"] is False
+    # The form must not even offer social fields for a model that ignores them.
+    assert "housing_instability" not in fields
+
+
+def test_profile_mismatch_is_rejected_not_silently_imputed(client):
+    """Sending full-profile data to the public model must fail loudly."""
+    response = client.post("/api/v1/assessments",
+                           json={"patient": {"external_ref": "MISMATCH"},
+                                 "intake": HIGH_RISK, "profile": "public_clinical"})
+    assert response.status_code == 422
+    assert "requires fields" in response.json()["detail"]
+
+
+def test_both_profiles_served(client):
+    body = client.get("/api/v1/model").json()
+    assert set(body["available_profiles"]) == {"full", "public_clinical"}
 
 
 def test_unknown_field_is_rejected(client):
     response = client.post("/api/v1/assessments",
-                           json={"patient": {"external_ref": "X"},
+                           json={"patient": {"external_ref": "X"}, "profile": "full",
                                  "intake": {**LOW_RISK, "patient_name": "Jane Doe"}})
     assert response.status_code == 422
 
 
 def test_out_of_range_input_is_rejected(client):
     response = client.post("/api/v1/assessments",
-                           json={"patient": {"external_ref": "X"}, "intake": {**LOW_RISK, "age": 7}})
+                           json={"patient": {"external_ref": "X"}, "profile": "full",
+                                 "intake": {**LOW_RISK, "age": 7}})
     assert response.status_code == 422
 
 
 def test_inconsistent_input_is_rejected(client):
     response = client.post(
         "/api/v1/assessments",
-        json={"patient": {"external_ref": "X"},
+        json={"patient": {"external_ref": "X"}, "profile": "full",
               "intake": {**LOW_RISK, "medication_count": 2, "high_risk_med_count": 6}})
     assert response.status_code == 422
 
@@ -263,7 +392,7 @@ def test_inconsistent_input_is_rejected(client):
 def test_external_ref_rejects_obvious_identifiers(client):
     response = client.post("/api/v1/assessments",
                            json={"patient": {"external_ref": "jane.doe@example.com"},
-                                 "intake": LOW_RISK})
+                                 "profile": "full", "intake": LOW_RISK})
     assert response.status_code == 422
 
 
@@ -281,7 +410,7 @@ def test_schema_has_nowhere_to_store_phi():
 def test_age_over_89_is_capped(client):
     """HIPAA Safe Harbor: ages above 89 must not be stored exactly."""
     body = client.post("/api/v1/assessments",
-                       json={"patient": {"external_ref": "TEST-AGE"},
+                       json={"patient": {"external_ref": "TEST-AGE"}, "profile": "full",
                              "intake": {**LOW_RISK, "age": 97}}).json()
     stored = client.get(f"/api/v1/assessments/{body['assessment_id']}").json()
     assert stored["features"]["age"] <= 90

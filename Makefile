@@ -7,8 +7,16 @@ install:
 data:
 	python -m ml.generate_cohort --n 60000
 
+public-data:
+	python -m ml.ingest.uci_diabetes
+
 train:
 	python -m ml.train
+
+train-public:
+	python -m ml.train --data data/cohort_public.parquet --profile public_clinical
+
+train-all: data train public-data train-public
 
 test:
 	pytest tests/ -v
@@ -25,7 +33,7 @@ build:
 docker:
 	docker compose up --build
 
-demo: data train build
+demo: train-all build
 	uvicorn api.main:app --port 8000
 
 clean:

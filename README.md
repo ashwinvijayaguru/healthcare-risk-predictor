@@ -4,13 +4,14 @@ Predicts whether a patient is likely to become a high healthcare utilizer in the
 next 6–12 months, explains why in terms a care manager can act on, and writes a
 summary the patient can actually read.
 
-Trained on public/synthetic data. **No PHI anywhere in this repository**, by
-design and by structural constraint rather than by policy.
+Ships **two trained models**: one on a real public hospital dataset, one on a
+synthetic cohort. **No PHI anywhere in this repository**, structurally rather
+than by policy. Patient summaries are written by **OpenAI**, with a
+deterministic template fallback.
 
 ```bash
 pip install -r requirements.txt
-python -m ml.generate_cohort --n 60000
-python -m ml.train
+make train-all                       # both models (~3 min; downloads the UCI file)
 cd web && npm install && npm run build && cd ..
 uvicorn api.main:app --port 8000     # → http://localhost:8000
 ```
@@ -19,18 +20,34 @@ uvicorn api.main:app --port 8000     # → http://localhost:8000
 
 | | |
 |---|---|
-| **Input** | 36 de-identified features: conditions, prior utilisation, medications, age, social drivers |
 | **Output** | Calibrated probability + risk tier, Shapley attribution, clinical red flags, patient-facing summary |
-| **Model** | Isotonic-calibrated classifier selected between LightGBM and regularised logistic regression |
-| **Holdout** | AUROC 0.883 · AUPRC 0.512 · Brier 0.041 · 9.3× lift in the top 5% |
-| **Latency** | 50–80 ms end to end (template narrator) |
+| **Model** | Isotonic-calibrated classifier, selected between LightGBM and logistic regression by paired bootstrap |
+| **Narrative** | OpenAI (`gpt-4o-mini` by default) → validated → deterministic template fallback |
+| **Latency** | 36–42 ms warm, end to end (template narrator) |
+
+### The two models
+
+| | `public_clinical` (default) | `full` |
+|---|---|---|
+| **Data** | **Real.** UCI Diabetes 130-US Hospitals, 101,766 encounters | Synthetic, calibrated to published statistics |
+| **Features** | 28 clinical / utilisation / medication | 36, **including social drivers** |
+| **Social determinants** | **None — the dataset has none** | Yes |
+| **Holdout AUROC** | **0.618** | 0.883 |
+| **Recall @ top 5%** | 8.3% | 46.7% |
+| **Selected estimator** | LightGBM | Logistic regression |
+
+That AUROC gap is the most useful thing in this repository. 0.883 is what a
+generator scores against its own assumptions; **0.618 is what real hospital data
+supports**, and it matches the published literature for this dataset (0.64–0.70).
+Quote the real number to a client.
 
 ## Documentation
 
 | Document | Covers |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System design and the five decisions behind it |
-| [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md) | Performance, calibration, subgroups, limitations |
+| [`docs/MODEL_CARD_PUBLIC.md`](docs/MODEL_CARD_PUBLIC.md) | **Real-data model** — performance, the leak found and fixed, limits |
+| [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md) | Synthetic model — performance, calibration, subgroups |
 | [`docs/DATASETS.md`](docs/DATASETS.md) | What trained it, what to swap in, the PHI position |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Running it, and the production checklist |
 | [`db/schema.sql`](db/schema.sql) | Canonical PostgreSQL DDL with views |
@@ -47,16 +64,17 @@ superutilizer/
 │   ├── train.py                 Candidate selection, calibration, evaluation, bundling
 │   ├── explain.py               Shapley attribution + 13 model-independent red-flag rules
 │   └── ingest/                  Adapters for real public datasets
-│       ├── cms_desynpuf.py      CMS synthetic Medicare claims
-│       ├── meps.py              MEPS — the only public source with individual SDOH
-│       └── sdoh_ahrq.py         AHRQ area-level social measures
+│       ├── uci_diabetes.py      **USED** — real 101,766-encounter hospital dataset
+│       ├── cms_desynpuf.py      CMS synthetic Medicare claims (untested)
+│       ├── meps.py              MEPS — individual-level SDOH (untested)
+│       └── sdoh_ahrq.py         AHRQ area-level social measures (untested)
 │
 ├── api/                         Serving
 │   ├── main.py                  App, middleware, rate limiting, SPA mount
 │   ├── config.py                Environment-driven settings
 │   ├── schemas.py               Pydantic contracts + import-time drift assertion
 │   ├── scoring.py               Model bundle, prediction, clinician summary
-│   ├── narrative.py             Patient summary: Claude → validated → template fallback
+│   ├── narrative.py             Patient summary: OpenAI → validated → template fallback
 │   ├── models_orm.py            SQLAlchemy models (no PHI columns exist)
 │   ├── db.py                    Engine, sessions, SQLite pragmas
 │   └── routers/
@@ -103,21 +121,27 @@ Interactive docs at `/docs`.
 rules run against the raw record. A low score cannot suppress a safety signal,
 because models drift and are sometimes just wrong.
 
-**The template narrator is the floor, not a stub.** If the LLM key is missing,
-the call times out, or output fails validation, the patient still gets a complete
-correct summary. A patient-facing health feature that can go blank because a
-third-party API had a bad minute is not a production feature.
+**The template narrator is the floor, not a stub.** If the OpenAI key is missing,
+the call times out, returns a truncated response, or fails validation, the
+patient still gets a complete correct summary. A patient-facing health feature
+that can go blank because a third-party API had a bad minute is not a production
+feature. The model only ever receives computed facts — never the raw record.
+
+**A model that cannot see something says so.** The public model has no social
+data, so eleven of the thirteen red-flag rules cannot run. They are reported as
+`rules_not_assessed`, never as "clear". "We checked and it is fine" and "nobody
+asked" are different answers, and conflating them is how a tool quietly tells a
+care manager a patient is safe.
 
 **Probabilities are bounded to what the data supports.** Isotonic calibration
 saturates; an early build returned 100% risk and told a patient "about 100 out of
 100 people need urgent hospital care." Bounds are now derived from observed event
 rates in the calibration tails.
 
-**LightGBM did not win.** It was trained as a real candidate against regularised
-logistic regression. A paired bootstrap put the AUPRC difference at −0.004, CI
-[−0.012, +0.005] — indistinguishable — so the selection rule keeps the simpler
-model. On real claims data the booster usually wins and the harness will pick it
-up automatically.
+**The model-selection prediction was tested and held.** On the synthetic cohort
+LightGBM lost to logistic regression (paired bootstrap −0.004, CI spanning zero),
+and the earlier model card predicted the booster would win on real claims data.
+It does: on the UCI dataset the harness selects LightGBM, with no code change.
 
 **The database has nowhere to put PHI.** No name, DOB, MRN, phone, email or
 address column exists; ages above 89 are capped; a test walks every column in the
@@ -126,11 +150,12 @@ metadata and fails if one is named after an identifier.
 ## Tests
 
 ```bash
-pytest tests/ -v     # 32 passing
+pytest tests/ -v     # 44 passing
 ```
 
-The ones that matter most: training/serving skew, probability bounds, red-flag
-independence, driver direction correctness, and the structural PHI assertion.
+The ones that matter most: training/serving skew (per profile), profile
+isolation (no social feature can reach the public model), the label-leak guard,
+probability bounds, red-flag independence, and the structural PHI assertion.
 
 ## Status
 

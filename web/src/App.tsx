@@ -7,17 +7,20 @@ import RedFlags from "./components/RedFlags";
 import PatientLetter from "./components/PatientLetter";
 import {
   DEFAULT_INTAKE,
+  DEFAULT_PUBLIC_INTAKE,
   PRESETS,
+  PUBLIC_PRESETS,
   getFormSchema,
   getModelInfo,
   scorePatient,
 } from "./lib/api";
-import type { Assessment, FormSchema, Intake, ModelInfo } from "./lib/types";
+import type { Assessment, FormSchema, Intake, ModelInfo, Profile } from "./lib/types";
 
 export default function App() {
+  const [profile, setProfile] = useState<Profile>("public_clinical");
   const [schema, setSchema] = useState<FormSchema | null>(null);
   const [model, setModel] = useState<ModelInfo | null>(null);
-  const [intake, setIntake] = useState<Intake>({ ...DEFAULT_INTAKE });
+  const [intake, setIntake] = useState<Intake>({ ...DEFAULT_PUBLIC_INTAKE });
   const [preset, setPreset] = useState<string | null>(null);
   const [assessment, setAssessment] = useState<Assessment | null>(null);
   const [scoring, setScoring] = useState(false);
@@ -25,13 +28,27 @@ export default function App() {
   const [bootError, setBootError] = useState<string | null>(null);
 
   useEffect(() => {
-    Promise.all([getFormSchema(), getModelInfo()])
+    Promise.all([getFormSchema(profile), getModelInfo(profile)])
       .then(([s, m]) => {
         setSchema(s);
         setModel(m);
+        setBootError(null);
       })
       .catch((e: Error) => setBootError(e.message));
-  }, []);
+  }, [profile]);
+
+  // Switching model switches the whole input contract, so the form is reset
+  // rather than carrying values the new model has no slot for.
+  const switchProfile = (next: Profile) => {
+    if (next === profile) return;
+    setProfile(next);
+    setIntake({ ...(next === "full" ? DEFAULT_INTAKE : DEFAULT_PUBLIC_INTAKE) });
+    setPreset(null);
+    setAssessment(null);
+    setError(null);
+  };
+
+  const presets = profile === "full" ? PRESETS : PUBLIC_PRESETS;
 
   const update = useCallback((name: string, value: number) => {
     setIntake((current) => ({ ...current, [name]: value }));
@@ -39,7 +56,7 @@ export default function App() {
   }, []);
 
   const applyPreset = (id: string) => {
-    const found = PRESETS.find((p) => p.id === id);
+    const found = presets.find((p) => p.id === id);
     if (!found) return;
     setIntake({ ...found.intake });
     setPreset(id);
@@ -48,7 +65,7 @@ export default function App() {
   };
 
   const reset = () => {
-    setIntake({ ...DEFAULT_INTAKE });
+    setIntake({ ...(profile === "full" ? DEFAULT_INTAKE : DEFAULT_PUBLIC_INTAKE) });
     setPreset(null);
     setAssessment(null);
     setError(null);
@@ -59,7 +76,7 @@ export default function App() {
     setError(null);
     try {
       const ref = `DEMO-${Date.now().toString(36).toUpperCase()}`;
-      setAssessment(await scorePatient(ref, intake));
+      setAssessment(await scorePatient(ref, intake, profile));
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -89,11 +106,32 @@ export default function App() {
           </span>
           {model && (
             <span>
-              {model.model_name} v{model.model_version} · trained {trained}
+              v{model.model_version} · trained {trained}
             </span>
           )}
         </div>
       </header>
+
+      {model && (
+        <div className={`modelbar${model.has_sdoh ? "" : " modelbar--limited"}`}>
+          <div className="modelbar__choice" role="radiogroup" aria-label="Model">
+            {model.available_profiles.map((p) => (
+              <button
+                key={p}
+                role="radio"
+                aria-checked={profile === p}
+                onClick={() => switchProfile(p)}
+              >
+                {p === "full" ? "Synthetic cohort" : "Real public data"}
+              </button>
+            ))}
+          </div>
+          <p>
+            <strong>{model.profile_label}.</strong> {model.profile_source}.{" "}
+            {model.profile_caveat}
+          </p>
+        </div>
+      )}
 
       <div className="workspace">
         <div className="column">
@@ -103,7 +141,7 @@ export default function App() {
             </div>
             <div className="panel__body">
               <div className="presets">
-                {PRESETS.map((p) => (
+                {presets.map((p) => (
                   <button
                     key={p.id}
                     className="preset"
@@ -183,7 +221,11 @@ export default function App() {
               </div>
 
               <Attribution assessment={assessment} />
-              <RedFlags flags={assessment.red_flags} />
+              <RedFlags
+                flags={assessment.red_flags}
+                notAssessed={assessment.rules_not_assessed}
+                hasSdoh={assessment.has_sdoh}
+              />
 
               <div className="panel">
                 <div className="panel__head">
