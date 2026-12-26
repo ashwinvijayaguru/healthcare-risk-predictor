@@ -20,14 +20,21 @@ class Settings(BaseSettings):
     # sqlite for the demo; point at postgresql+psycopg://... in any real deployment
     database_url: str = f"sqlite:///{PROJECT_ROOT / 'data' / 'app.db'}"
     model_path: Path = PROJECT_ROOT / "artifacts" / "model.joblib"
+    # Which trained profile serves by default: "full" (synthetic, has SDOH) or
+    # "public_clinical" (real UCI data, no SDOH).
+    default_profile: str = "public_clinical"
     metrics_path: Path = PROJECT_ROOT / "artifacts" / "metrics.json"
 
     cors_origins: str = "http://localhost:5173,http://localhost:4173,http://localhost:8080"
 
     # Optional: enables LLM-written patient summaries. Without it the service
     # falls back to a deterministic template - the app never hard-depends on it.
-    anthropic_api_key: str | None = None
-    anthropic_model: str = "claude-sonnet-4-6"
+    openai_api_key: str | None = None
+    # gpt-4o-mini is the default: this is a constrained rewriting task, so a
+    # small fast model is the right tool. gpt-4o, gpt-4.1 and gpt-5 also work.
+    openai_model: str = "gpt-4o-mini"
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_organization: str | None = None
     llm_timeout_seconds: float = 25.0
     llm_max_tokens: int = 1100
 

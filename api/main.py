@@ -33,6 +33,8 @@ PUBLIC_PATHS = {"/api/v1/health", "/docs", "/redoc", "/openapi.json"}
 async def lifespan(app: FastAPI):
     init_db()
     try:
+        for available_profile in RiskScorer.available():
+            RiskScorer.instance(available_profile)
         scorer = RiskScorer.instance()
         with session_scope() as session:
             # Record the live model so a score can always be traced to a version.
@@ -49,7 +51,8 @@ async def lifespan(app: FastAPI):
                     holdout_metrics=scorer.bundle.get("holdout_metrics", {}),
                     tier_cuts=scorer.bundle["tier_cuts"],
                     is_active=1))
-        log.info("model %s ready", scorer.bundle["model_version"])
+        log.info("models ready: %s (serving %s by default)",
+                 RiskScorer.available(), scorer.profile)
     except Exception as exc:  # noqa: BLE001
         # Boot without a model so /health can report the problem instead of the
         # container crash-looping with the reason buried in the logs.

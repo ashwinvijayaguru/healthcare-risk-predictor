@@ -18,6 +18,9 @@ from api.schemas import (
     AssessmentResponse,
 )
 from api.scoring import RiskScorer
+from ml.config import FEATURE_PROFILES
+
+PROFILE_REQUIRED = {name: set(cols) for name, cols in FEATURE_PROFILES.items()}
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["assessments"])
@@ -51,8 +54,19 @@ def create_assessment(
     session: Annotated[Session, Depends(get_session)],
 ) -> AssessmentResponse:
     """Score one member and, unless asked not to, persist the result."""
-    scorer = RiskScorer.instance()
-    intake = payload.intake.model_dump()
+    scorer = RiskScorer.instance(payload.profile)
+    # Only the features the chosen model's profile declares. A model trained
+    # without social data must not receive social data and appear to use it.
+    needed = PROFILE_REQUIRED[scorer.profile]
+    intake = {k: v for k, v in payload.intake.model_dump().items()
+              if v is not None and k in needed}
+
+    missing = needed - set(intake)
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=(f"model profile '{scorer.profile}' requires fields that were not "
+                    f"supplied: {sorted(missing)}"))
 
     # Safe Harbor: never persist or reason about an exact age above 89.
     if intake["age"] > MAX_AGE_STORED:
